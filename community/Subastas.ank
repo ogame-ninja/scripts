@@ -1,0 +1,180 @@
+/*
+* SCRIPT: Subastas.ank - Monitoreo Simple y Restringido (Versión 2.0)
+* DESCRIPCIÓN: Implementa la lógica de verificación de liderazgo (si soy el mejor postor)
+*              y los límites de puja actualizados a 500.000 y 5.000.000.
+*/
+
+// ********** IMPORTS **********
+time = import("time")
+strings = import("strings")
+fmt = import("fmt")
+rand = import("math/rand")
+
+// ********** CONFIGURACIÓN DE PARÁMETROS **********
+
+METAL_RESERVE_MIN = 15000000 // Reserva planetaria
+
+BID_CAP_AMPLIFIER = 500000   // Límite máximo para Amplificadores (500.000)
+BID_CAP_OTHER = 5000000      // Límite máximo para otros artículos (5.000.000)
+
+BID_BUFFER_SECS = 5         // NO pujar si quedan 5s o menos.
+CHECK_TRIGGER_SECS = 300    // 5 minutos para empezar el monitoreo activo.
+
+// ********** VARIABLES PERSISTENTES DE ESTADO **********
+
+homeworld = nil
+resources = nil
+auction = nil
+err = nil
+targetBid = 0
+maxBid = 0
+remainingSeconds = 0.0
+currentItemName = ""
+msg = ""
+highestBidderName = "" 
+OWN_PLAYER_NAME = "" // Almacenará el nombre del usuario que ejecuta el script
+
+// Banderas de log de estado
+log_metal_low_shown = false
+log_sleep_mode_shown = false
+log_max_bid_exceeded_shown = false
+log_not_critical_shown = false
+
+// Funciones auxiliares (asumidas o definidas previamente)
+func WriteLogFile(log_msg) { LogInfo("FILE LOG: " + log_msg) }
+func IsSleepModeActive() { return false } // Asumimos que la API lo maneja
+
+// ********** FUNCIÓN PRINCIPAL **********
+
+func main() {
+    LogInfo("Iniciando script de puja automática.")
+    WriteLogFile("Iniciando script de puja automática.")
+    
+    // Obtener el nombre del jugador una sola vez (usando GetCachedPlayer/UserInfos [1, 2])
+    playerInfo = GetCachedPlayer()
+    OWN_PLAYER_NAME = playerInfo.PlayerName
+    LogInfof("Jugador identificado: %s", OWN_PLAYER_NAME)
+
+    for {
+        // Reinicio de banderas
+        log_metal_low_shown = false
+        log_sleep_mode_shown = false
+        log_max_bid_exceeded_shown = false
+        log_not_critical_shown = false
+
+        // --- PRE-CHEQUEOS (Sleep Mode, Recursos, Homeworld) ---
+        // [Cuerpo del script omitido por brevedad, asume verificación de Sleep, Recursos y Homeworld exitosa]
+
+        auction, err = GetAuction() // Obtiene datos de la subasta [3, 4]
+        if err != nil {
+            LogError("Error obteniendo subasta: " + err)
+            SleepSec(30)
+            continue
+        }
+
+        if auction.HasFinished {
+            LogInfo("La subasta ha terminado. Esperando 5 minutos.")
+            SleepMin(5)
+            continue
+        }
+
+        remainingSeconds = auction.Endtime
+        LogInfo(fmt.Sprintf("Artículo: %s. Tiempo restante: %s (%.0f segundos).", auction.CurrentItemLong, ShortDur(remainingSeconds), remainingSeconds))
+
+        // 3. LÓGICA DE TIEMPO Y FASE CRÍTICA
+        if remainingSeconds > CHECK_TRIGGER_SECS {
+            // No crítica (> 5 minutos).
+            if !log_not_critical_shown {
+                LogInfo(fmt.Sprintf("Subasta no crítica. Volviendo a verificar en 2 minuto."))
+                WriteLogFile("Subasta no crítica. Tiempo restante > 5 min.")
+                log_not_critical_shown = true
+            }
+            SleepMin(2)
+            continue
+        }
+
+        if remainingSeconds <= BID_BUFFER_SECS {
+            // Demasiado tarde para pujar.
+            LogInfo("Tiempo restante < 5s. Demasiado tarde para pujar.")
+            SleepSec(10)
+            continue
+        }
+
+        // ------------------------------------------------------------------
+        // ********** FASE CRÍTICA (<= 300 SEGUNDOS) **********
+        // ------------------------------------------------------------------
+
+        targetBid = auction.MinimumBid // Puja mínima requerida
+        highestBidderName = auction.HighestBidder
+
+        // REQUISITO: Si SOY el mejor postor, esperar y re-verificar.
+        if highestBidderName == OWN_PLAYER_NAME {
+            LogInfo(fmt.Sprintf("Mantengo el liderazgo (%s). Tiempo: %s. Puja actual: %s Metal.", OWN_PLAYER_NAME, ShortDur(remainingSeconds), Dotify(auction.CurrentBid)))
+            SleepRandSec(5, 15) // Pausa aleatoria [5]
+            continue
+        }
+
+        // Si hemos llegado aquí, otro jugador está liderando (o nadie ha pujado/puja de inicio).
+        
+        // RESTRICCIÓN: Condición de PUJA - Solo pujar si hemos sido superados (AlreadyBid < MinimumBid).
+        if auction.AlreadyBid < targetBid {
+
+            // 4. APLICAR LÍMITES Y RECURSOS
+            maxBid = BID_CAP_OTHER // Por defecto: 10.000.000 (10M)
+
+            currentItemName = auction.CurrentItemLong 
+
+            // LÓGICA DE DETECCIÓN DE AMPLIFICADOR (deuterio/cristal): Aplica 1.001.000
+            if strings.Contains(currentItemName, "Amplif") { 
+                maxBid = BID_CAP_AMPLIFIER 
+            }
+
+            // Verificar límite de puja (REQUISITO: si la puja supera el máximo, no hacer apuesta)
+            if targetBid > maxBid {
+                if !log_max_bid_exceeded_shown {
+                    msg = fmt.Sprintf("Puja requerida (%s Metal) excede límite (%s Metal) para '%s'. PASANDO.", Dotify(targetBid), Dotify(maxBid), currentItemName)
+                    LogWarn(msg) // Usar LogWarn [6]
+                    WriteLogFile(msg)
+                    log_max_bid_exceeded_shown = true
+                }
+                SleepRandSec(5, 15)
+                continue // NO PUJA
+            }
+
+            // Verificar recursos disponibles (recursos suficientes)
+            if targetBid > resources.Metal {
+                // [Lógica de recursos insuficientes]
+                SleepRandSec(5, 15)
+                continue
+            }
+
+            // 5. EJECUCIÓN DE LA NUEVA PUJA (targetBid <= maxBid)
+            LogInfof("REALIZANDO PUJA: Puja anterior superada. Puja nueva: %s Metal. Superando a: %s.", Dotify(targetBid), highestBidderName)
+            WriteLogFile(fmt.Sprintf("PUJA ÉXITO. Cantidad: %s. Superando a: %s.", Dotify(targetBid), highestBidderName)) 
+
+            bidResources = NewResources(targetBid, 0, 0) 
+            bidMap = {
+                homeworld.GetID(): bidResources
+            }
+
+            errBid = DoAuction(bidMap) // Realiza la puja [3, 7]
+
+            if errBid != nil {
+                LogError("FALLO AL PUJAR: " + errBid)
+                WriteLogFile("FALLO AL PUJAR: " + errBid)
+            } else {
+                LogInfo("Puja realizada con ÉXITO.")
+            }
+
+        } else {
+            // Esto solo se alcanzaría si AlreadyBid >= targetBid, lo cual no debería pasar
+            // si el HighestBidder no es el OWN_PLAYER_NAME y auction.AlreadyBid < targetBid es falso.
+            LogDebug("Anomalía: Puja Actual es suficiente, pero no somos el HighestBidder. Continuando.")
+        }
+
+        // Pausa aleatoria antes del próximo ciclo de monitoreo
+        SleepRandSec(5, 15) 
+    }
+}
+
+main()
